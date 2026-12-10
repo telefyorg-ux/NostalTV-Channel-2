@@ -1,0 +1,6 @@
+{
+  "name": "NostalTV",
+  "description": "Plataforma digital de streaming HLS, notícias, alertas e preservação histórica colaborativa RetroMemorial.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
