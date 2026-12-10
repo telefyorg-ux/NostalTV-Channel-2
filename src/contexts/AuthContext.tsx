@@ -1,18 +1,31 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react';
-import type { Session, User } from '@supabase/supabase-js';
-import { apiRequest } from '../lib/api';
-import { isSupabaseClientConfigured, supabase } from '../lib/supabase';
+import { apiRequest, setAuthToken } from '../lib/api';
 import type { Profile } from '../types/nostaltv';
 
+interface SessionResponse {
+  authenticated: boolean;
+  user: Profile | null;
+  needsAdminSetup: boolean;
+  passcodeConfigured: boolean;
+}
+
+interface AuthResponse {
+  token: string;
+  user: Profile;
+  needsAdminSetup?: boolean;
+}
+
 interface AuthContextValue {
-  user: User | null;
-  session: Session | null;
+  user: Profile | null;
   profile: Profile | null;
   loading: boolean;
   authError: string | null;
-  supabaseConfigured: boolean;
+  needsAdminSetup: boolean;
+  passcodeConfigured: boolean;
   signIn: (email: string, password: string) => Promise<void>;
-  signUp: (email: string, password: string, fullName: string) => Promise<{ needsEmailConfirmation: boolean }>;
+  signUp: (email: string, password: string, fullName: string) => Promise<void>;
+  claimAdmin: (email: string, password: string, fullName: string) => Promise<void>;
+  signInWithPasscode: (passcode: string, email?: string) => Promise<void>;
   signOut: () => Promise<void>;
   refreshProfile: () => Promise<void>;
 }
@@ -20,119 +33,98 @@ interface AuthContextValue {
 const AuthContext = createContext<AuthContextValue | undefined>(undefined);
 
 export function AuthProvider({ children }: { children: ReactNode }) {
-  const [user, setUser] = useState<User | null>(null);
-  const [session, setSession] = useState<Session | null>(null);
   const [profile, setProfile] = useState<Profile | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [needsAdminSetup, setNeedsAdminSetup] = useState<boolean>(false);
+  const [passcodeConfigured, setPasscodeConfigured] = useState<boolean>(false);
 
-  const syncProfile = useCallback(async (activeSession: Session | null) => {
-    if (!activeSession) {
-      setProfile(null);
-      return;
-    }
+  const loadSession = useCallback(async () => {
     try {
-      const data = await apiRequest<{ profile: Profile }>('/api/profile', {}, true);
-      setProfile(data.profile);
+      const res = await apiRequest<SessionResponse>('/api/auth/session');
+      setProfile(res.authenticated ? res.user : null);
+      setNeedsAdminSetup(Boolean(res.needsAdminSetup));
+      setPasscodeConfigured(Boolean(res.passcodeConfigured));
       setAuthError(null);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Erro ao sincronizar perfil.';
-      setAuthError(msg);
+      setAuthError(err instanceof Error ? err.message : 'Erro ao verificar sessão.');
       setProfile(null);
+    } finally {
+      setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    if (!supabase) {
-      setLoading(false);
-      return;
-    }
-
-    let mounted = true;
-
-    supabase.auth.getSession().then(async ({ data, error }) => {
-      if (!mounted) return;
-      if (error) {
-        setAuthError(error.message);
-      }
-      setSession(data.session);
-      setUser(data.session?.user ?? null);
-      await syncProfile(data.session);
-      if (mounted) setLoading(false);
-    });
-
-    const { data: listener } = supabase.auth.onAuthStateChange(async (_event, nextSession) => {
-      if (!mounted) return;
-      setSession(nextSession);
-      setUser(nextSession?.user ?? null);
-      await syncProfile(nextSession);
-      if (mounted) setLoading(false);
-    });
-
-    return () => {
-      mounted = false;
-      listener.subscription.unsubscribe();
-    };
-  }, [syncProfile]);
+    loadSession();
+  }, [loadSession]);
 
   const signIn = async (email: string, password: string) => {
-    if (!supabase) {
-      throw new Error('Supabase não está configurado no ambiente.');
-    }
     setAuthError(null);
-    const { data, error } = await supabase.auth.signInWithPassword({ email, password });
-    if (error) {
-      throw new Error(error.message);
-    }
-    await syncProfile(data.session);
+    const res = await apiRequest<AuthResponse>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ email, password }),
+    });
+    setAuthToken(res.token);
+    setProfile(res.user);
   };
 
   const signUp = async (email: string, password: string, fullName: string) => {
-    if (!supabase) {
-      throw new Error('Supabase não está configurado no ambiente.');
-    }
     setAuthError(null);
-    const { data, error } = await supabase.auth.signUp({
-      email,
-      password,
-      options: {
-        data: { full_name: fullName },
-      },
+    const res = await apiRequest<AuthResponse>('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify({ email, password, full_name: fullName }),
     });
-    if (error) {
-      throw new Error(error.message);
-    }
-    if (data.session) {
-      await syncProfile(data.session);
-    }
-    return {
-      needsEmailConfirmation: !data.session,
-    };
+    setAuthToken(res.token);
+    setProfile(res.user);
+  };
+
+  const claimAdmin = async (email: string, password: string, fullName: string) => {
+    setAuthError(null);
+    const res = await apiRequest<AuthResponse>('/api/auth/claim-admin', {
+      method: 'POST',
+      body: JSON.stringify({ email, password, full_name: fullName }),
+    });
+    setAuthToken(res.token);
+    setProfile(res.user);
+    setNeedsAdminSetup(false);
+  };
+
+  const signInWithPasscode = async (passcode: string, email?: string) => {
+    setAuthError(null);
+    const res = await apiRequest<AuthResponse>('/api/auth/admin-passcode', {
+      method: 'POST',
+      body: JSON.stringify({ passcode, email }),
+    });
+    setAuthToken(res.token);
+    setProfile(res.user);
   };
 
   const signOut = async () => {
-    if (!supabase) return;
-    await supabase.auth.signOut();
-    setProfile(null);
-    setSession(null);
-    setUser(null);
+    try {
+      await apiRequest('/api/auth/logout', { method: 'POST' }, true);
+    } finally {
+      setAuthToken(null);
+      setProfile(null);
+    }
   };
 
   const refreshProfile = async () => {
-    await syncProfile(session);
+    await loadSession();
   };
 
   return (
     <AuthContext.Provider
       value={{
-        user,
-        session,
+        user: profile,
         profile,
         loading,
         authError,
-        supabaseConfigured: isSupabaseClientConfigured,
+        needsAdminSetup,
+        passcodeConfigured,
         signIn,
         signUp,
+        claimAdmin,
+        signInWithPasscode,
         signOut,
         refreshProfile,
       }}

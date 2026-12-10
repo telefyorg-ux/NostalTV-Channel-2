@@ -1,6 +1,18 @@
+import crypto from 'node:crypto';
 import { Router } from 'express';
+import {
+  getDb,
+  serializeAlert,
+  serializeChannel,
+  serializeContribution,
+  serializeIntegration,
+  serializeLiveStream,
+  serializeNews,
+  serializeReport,
+  serializeRetroItem,
+  serializeUser,
+} from '../db.ts';
 import { type AuthenticatedRequest, requireAdmin, requireAuth } from '../middleware/auth.ts';
-import { getSupabaseAdmin } from '../supabaseAdmin.ts';
 import {
   asNonEmptyString,
   asOptionalString,
@@ -14,34 +26,23 @@ export const adminRouter = Router();
 adminRouter.use(requireAuth);
 adminRouter.use(requireAdmin);
 
-adminRouter.get('/stats', async (_req, res) => {
-  const admin = getSupabaseAdmin();
-  if (!admin) {
-    res.status(503).json({ error: 'Supabase não configurado.' });
-    return;
-  }
-
+adminRouter.get('/stats', (_req, res) => {
   try {
-    const [users, channels, liveChannels, alerts, news, memorialApproved, memorialPending, pendingContribs] = await Promise.all([
-      admin.from('profiles').select('id', { count: 'exact', head: true }),
-      admin.from('channels').select('id', { count: 'exact', head: true }),
-      admin.from('channels').select('id', { count: 'exact', head: true }).eq('is_live', true),
-      admin.from('alerts').select('id', { count: 'exact', head: true }).eq('is_active', true),
-      admin.from('news_items').select('id', { count: 'exact', head: true }).eq('is_published', true),
-      admin.from('retromemorial_items').select('id', { count: 'exact', head: true }).eq('status', 'approved'),
-      admin.from('retromemorial_items').select('id', { count: 'exact', head: true }).eq('status', 'pending'),
-      admin.from('retromemorial_contributions').select('id', { count: 'exact', head: true }).eq('status', 'pending'),
-    ]);
+    const db = getDb();
+    const countQuery = (sql: string) => Number(db.prepare(sql).get()?.count || 0);
 
     res.json({
       stats: {
-        totalUsers: users.count || 0,
-        totalChannels: channels.count || 0,
-        liveChannels: liveChannels.count || 0,
-        activeAlerts: alerts.count || 0,
-        publishedNews: news.count || 0,
-        approvedMemorialItems: memorialApproved.count || 0,
-        pendingModeration: (memorialPending.count || 0) + (pendingContribs.count || 0),
+        totalUsers: countQuery('SELECT COUNT(*) as count FROM users'),
+        totalChannels: countQuery('SELECT COUNT(*) as count FROM channels'),
+        liveChannels: countQuery('SELECT COUNT(*) as count FROM channels WHERE is_live = 1'),
+        activeAlerts: countQuery('SELECT COUNT(*) as count FROM alerts WHERE is_active = 1'),
+        publishedNews: countQuery('SELECT COUNT(*) as count FROM news_items WHERE is_published = 1'),
+        approvedMemorialItems: countQuery("SELECT COUNT(*) as count FROM retromemorial_items WHERE status = 'approved'"),
+        pendingModeration:
+          countQuery("SELECT COUNT(*) as count FROM retromemorial_items WHERE status = 'pending'") +
+          countQuery("SELECT COUNT(*) as count FROM retromemorial_contributions WHERE status = 'pending'"),
+        openReports: countQuery("SELECT COUNT(*) as count FROM retromemorial_reports WHERE status = 'open'"),
       },
     });
   } catch {
@@ -49,26 +50,98 @@ adminRouter.get('/stats', async (_req, res) => {
   }
 });
 
-// Users
-adminRouter.get('/users', async (_req, res) => {
-  const admin = getSupabaseAdmin();
-  if (!admin) return;
+// Transmissão Ao Vivo Principal (Home)
+adminRouter.get('/live', (_req, res) => {
+  try {
+    const db = getDb();
+    const row = db.prepare('SELECT * FROM live_streams ORDER BY updated_at DESC LIMIT 1').get();
+    res.json({ liveStream: row ? serializeLiveStream(row) : null });
+  } catch {
+    res.status(500).json({ error: 'Erro ao carregar configuração da transmissão ao vivo.' });
+  }
+});
+
+adminRouter.put('/live', (req: AuthenticatedRequest, res) => {
+  if (!req.authUser) return;
+
+  const title = asNonEmptyString(req.body?.title, 180);
+  const description = asOptionalString(req.body?.description, 1000);
+  const streamCheck = validateSafeMediaOrLinkUrl(req.body?.stream_url);
+  const posterCheck = validateSafeMediaOrLinkUrl(req.body?.poster_url);
+
+  if (!title) {
+    res.status(400).json({ error: 'Título da transmissão ao vivo é obrigatório.' });
+    return;
+  }
+  if (!streamCheck.valid || !posterCheck.valid) {
+    res.status(400).json({ error: streamCheck.error || posterCheck.error });
+    return;
+  }
 
   try {
-    const { data, error } = await admin.from('profiles').select('*').order('created_at', { ascending: false });
-    if (error) {
-      res.status(500).json({ error: 'Erro ao listar usuários.' });
-      return;
+    const db = getDb();
+    const existing = db.prepare('SELECT id FROM live_streams LIMIT 1').get();
+    const now = new Date().toISOString();
+    const active = Boolean(req.body?.active && streamCheck.value) ? 1 : 0;
+    const chatEnabled = Boolean(req.body?.chat_enabled) ? 1 : 0;
+
+    let id: string;
+    if (existing) {
+      id = String(existing.id);
+      db.prepare(
+        `UPDATE live_streams
+         SET title = ?, description = ?, stream_url = ?, poster_url = ?, active = ?, chat_enabled = ?, updated_by = ?, updated_at = ?
+         WHERE id = ?`,
+      ).run(
+        title,
+        description,
+        streamCheck.value,
+        posterCheck.value,
+        active,
+        chatEnabled,
+        req.authUser.id,
+        now,
+        id,
+      );
+    } else {
+      id = crypto.randomUUID();
+      db.prepare(
+        `INSERT INTO live_streams (id, title, description, stream_url, poster_url, active, chat_enabled, updated_by, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        id,
+        title,
+        description,
+        streamCheck.value,
+        posterCheck.value,
+        active,
+        chatEnabled,
+        req.authUser.id,
+        now,
+        now,
+      );
     }
-    res.json({ users: data || [] });
+
+    const updated = db.prepare('SELECT * FROM live_streams WHERE id = ?').get(id);
+    res.json({ liveStream: updated ? serializeLiveStream(updated) : null });
+  } catch {
+    res.status(500).json({ error: 'Falha ao salvar transmissão ao vivo.' });
+  }
+});
+
+// Users
+adminRouter.get('/users', (_req, res) => {
+  try {
+    const db = getDb();
+    const rows = db.prepare('SELECT * FROM users ORDER BY created_at DESC').all();
+    res.json({ users: rows.map(serializeUser) });
   } catch {
     res.status(500).json({ error: 'Falha ao consultar usuários.' });
   }
 });
 
-adminRouter.patch('/users/:id/role', async (req: AuthenticatedRequest, res) => {
-  const admin = getSupabaseAdmin();
-  if (!admin || !req.authUser) return;
+adminRouter.patch('/users/:id/role', (req: AuthenticatedRequest, res) => {
+  if (!req.authUser) return;
 
   const allowedRoles = ['user', 'moderator', 'admin'];
   const role = allowedRoles.includes(req.body?.role) ? req.body.role : null;
@@ -83,31 +156,31 @@ adminRouter.patch('/users/:id/role', async (req: AuthenticatedRequest, res) => {
   }
 
   try {
-    const { data, error } = await admin
-      .from('profiles')
-      .update({ role, updated_at: new Date().toISOString() })
-      .eq('id', req.params.id)
-      .select('*')
-      .single();
-
-    if (error) {
-      res.status(500).json({ error: 'Erro ao atualizar permissão do usuário.' });
+    const db = getDb();
+    const now = new Date().toISOString();
+    const result = db.prepare('UPDATE users SET role = ?, updated_at = ? WHERE id = ?').run(
+      role,
+      now,
+      req.params.id,
+    );
+    if (Number(result.changes) === 0) {
+      res.status(404).json({ error: 'Usuário não encontrado.' });
       return;
     }
-    res.json({ user: data });
+    const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(req.params.id);
+    res.json({ user: updated ? serializeUser(updated) : null });
   } catch {
     res.status(500).json({ error: 'Falha ao atualizar papel do usuário.' });
   }
 });
 
 // Channels & Transmissions
-adminRouter.post('/channels', async (req: AuthenticatedRequest, res) => {
-  const admin = getSupabaseAdmin();
-  if (!admin || !req.authUser) return;
+adminRouter.post('/channels', (req: AuthenticatedRequest, res) => {
+  if (!req.authUser) return;
 
   const name = asNonEmptyString(req.body?.name, 120);
   const channelNumber = Number(req.body?.channel_number);
-  const category = asOptionalString(req.body?.category, 80) || 'Cultura';
+  const category = asOptionalString(req.body?.category, 80) || 'Canais Abertos';
   const description = asOptionalString(req.body?.description, 1000);
   const streamCheck = validateSafeMediaOrLinkUrl(req.body?.stream_url);
   const posterCheck = validateSafeMediaOrLinkUrl(req.body?.poster_url);
@@ -121,38 +194,43 @@ adminRouter.post('/channels', async (req: AuthenticatedRequest, res) => {
     return;
   }
 
-  try {
-    const { data, error } = await admin
-      .from('channels')
-      .insert({
-        name,
-        channel_number: channelNumber,
-        slug: sanitizeSlug(`${channelNumber}-${name}`),
-        category,
-        description,
-        stream_url: streamCheck.value,
-        poster_url: posterCheck.value,
-        is_live: Boolean(req.body?.is_live && streamCheck.value),
-        is_featured: Boolean(req.body?.is_featured),
-        created_by: req.authUser.id,
-      })
-      .select('*')
-      .single();
+  const id = crypto.randomUUID();
+  const slug = sanitizeSlug(`${channelNumber}-${name}`) || `canal-${channelNumber}`;
+  const now = new Date().toISOString();
+  const isLive = Boolean(req.body?.is_live && streamCheck.value) ? 1 : 0;
+  const isFeatured = Boolean(req.body?.is_featured) ? 1 : 0;
 
-    if (error) {
-      res.status(400).json({ error: 'Não foi possível criar o canal. Verifique se o número já está em uso.' });
-      return;
-    }
-    res.status(201).json({ channel: data });
+  try {
+    const db = getDb();
+    db.prepare(
+      `INSERT INTO channels (
+        id, channel_number, name, slug, category, description, stream_url, poster_url,
+        is_live, is_featured, active, sort_order, created_by, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?)`,
+    ).run(
+      id,
+      channelNumber,
+      name,
+      slug,
+      category,
+      description,
+      streamCheck.value,
+      posterCheck.value,
+      isLive,
+      isFeatured,
+      req.authUser.id,
+      now,
+      now,
+    );
+
+    const inserted = db.prepare('SELECT * FROM channels WHERE id = ?').get(id);
+    res.status(201).json({ channel: inserted ? serializeChannel(inserted) : null });
   } catch {
-    res.status(500).json({ error: 'Erro ao cadastrar canal.' });
+    res.status(400).json({ error: 'Não foi possível criar o canal. Verifique se o número já está em uso.' });
   }
 });
 
-adminRouter.patch('/channels/:id', async (req, res) => {
-  const admin = getSupabaseAdmin();
-  if (!admin) return;
-
+adminRouter.patch('/channels/:id', (req, res) => {
   const streamCheck = validateSafeMediaOrLinkUrl(req.body?.stream_url);
   const posterCheck = validateSafeMediaOrLinkUrl(req.body?.poster_url);
   if (!streamCheck.valid || !posterCheck.valid) {
@@ -160,38 +238,49 @@ adminRouter.patch('/channels/:id', async (req, res) => {
     return;
   }
 
-  const updates: Record<string, unknown> = { updated_at: new Date().toISOString() };
-  if (typeof req.body?.name === 'string' && req.body.name.trim()) updates.name = req.body.name.trim().slice(0, 120);
-  if (typeof req.body?.channel_number === 'number') updates.channel_number = Math.floor(req.body.channel_number);
-  if (typeof req.body?.category === 'string') updates.category = req.body.category.trim().slice(0, 80);
-  if (typeof req.body?.description === 'string') updates.description = req.body.description.trim().slice(0, 1000);
-  if ('stream_url' in (req.body || {})) updates.stream_url = streamCheck.value;
-  if ('poster_url' in (req.body || {})) updates.poster_url = posterCheck.value;
-  if (typeof req.body?.is_live === 'boolean') updates.is_live = req.body.is_live;
-  if (typeof req.body?.is_featured === 'boolean') updates.is_featured = req.body.is_featured;
-
   try {
-    const { data, error } = await admin.from('channels').update(updates).eq('id', req.params.id).select('*').single();
-    if (error) {
-      res.status(500).json({ error: 'Erro ao atualizar canal ou transmissão.' });
+    const db = getDb();
+    const existing = db.prepare('SELECT * FROM channels WHERE id = ?').get(req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: 'Canal não encontrado.' });
       return;
     }
-    res.json({ channel: data });
+
+    const name = typeof req.body?.name === 'string' && req.body.name.trim()
+      ? req.body.name.trim().slice(0, 120)
+      : String(existing.name);
+    const channelNumber = typeof req.body?.channel_number === 'number'
+      ? Math.floor(req.body.channel_number)
+      : Number(existing.channel_number);
+    const category = typeof req.body?.category === 'string'
+      ? req.body.category.trim().slice(0, 80)
+      : String(existing.category);
+    const description = typeof req.body?.description === 'string'
+      ? req.body.description.trim().slice(0, 1000)
+      : String(existing.description || '');
+    const streamUrl = 'stream_url' in (req.body || {}) ? streamCheck.value : (existing.stream_url ? String(existing.stream_url) : null);
+    const posterUrl = 'poster_url' in (req.body || {}) ? posterCheck.value : (existing.poster_url ? String(existing.poster_url) : null);
+    const isLive = typeof req.body?.is_live === 'boolean' ? (req.body.is_live ? 1 : 0) : Number(existing.is_live);
+    const isFeatured = typeof req.body?.is_featured === 'boolean' ? (req.body.is_featured ? 1 : 0) : Number(existing.is_featured);
+    const now = new Date().toISOString();
+
+    db.prepare(
+      `UPDATE channels
+       SET name = ?, channel_number = ?, category = ?, description = ?, stream_url = ?, poster_url = ?, is_live = ?, is_featured = ?, updated_at = ?
+       WHERE id = ?`,
+    ).run(name, channelNumber, category, description, streamUrl, posterUrl, isLive, isFeatured, now, req.params.id);
+
+    const updated = db.prepare('SELECT * FROM channels WHERE id = ?').get(req.params.id);
+    res.json({ channel: updated ? serializeChannel(updated) : null });
   } catch {
     res.status(500).json({ error: 'Falha ao atualizar canal.' });
   }
 });
 
-adminRouter.delete('/channels/:id', async (req, res) => {
-  const admin = getSupabaseAdmin();
-  if (!admin) return;
-
+adminRouter.delete('/channels/:id', (req, res) => {
   try {
-    const { error } = await admin.from('channels').delete().eq('id', req.params.id);
-    if (error) {
-      res.status(500).json({ error: 'Erro ao remover canal.' });
-      return;
-    }
+    const db = getDb();
+    db.prepare('DELETE FROM channels WHERE id = ?').run(req.params.id);
     res.json({ ok: true });
   } catch {
     res.status(500).json({ error: 'Falha ao excluir canal.' });
@@ -199,10 +288,17 @@ adminRouter.delete('/channels/:id', async (req, res) => {
 });
 
 // Schedules
-adminRouter.post('/schedules', async (req, res) => {
-  const admin = getSupabaseAdmin();
-  if (!admin) return;
+adminRouter.get('/schedules', (_req, res) => {
+  try {
+    const db = getDb();
+    const schedules = db.prepare('SELECT * FROM schedules ORDER BY start_time ASC').all();
+    res.json({ schedules });
+  } catch {
+    res.status(500).json({ error: 'Erro ao listar grade de programação.' });
+  }
+});
 
+adminRouter.post('/schedules', (req, res) => {
   const channelId = asNonEmptyString(req.body?.channel_id, 64);
   const title = asNonEmptyString(req.body?.title, 180);
   const startTime = asNonEmptyString(req.body?.start_time, 64);
@@ -214,55 +310,53 @@ adminRouter.post('/schedules', async (req, res) => {
   }
 
   try {
-    const { data, error } = await admin
-      .from('schedules')
-      .insert({
-        channel_id: channelId,
-        title,
-        description: asOptionalString(req.body?.description, 600),
-        category: asOptionalString(req.body?.category, 60) || 'Transmissão',
-        start_time: startTime,
-        end_time: endTime,
-      })
-      .select('*')
-      .single();
+    const db = getDb();
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO schedules (id, channel_id, title, description, category, start_time, end_time, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      id,
+      channelId,
+      title,
+      asOptionalString(req.body?.description, 600),
+      asOptionalString(req.body?.category, 60) || 'Transmissão',
+      startTime,
+      endTime,
+      now,
+    );
 
-    if (error) {
-      res.status(400).json({ error: 'Erro ao adicionar programa à grade.' });
-      return;
-    }
-    res.status(201).json({ schedule: data });
+    const inserted = db.prepare('SELECT * FROM schedules WHERE id = ?').get(id);
+    res.status(201).json({ schedule: inserted });
   } catch {
-    res.status(500).json({ error: 'Falha ao registrar programação.' });
+    res.status(400).json({ error: 'Erro ao adicionar programa à grade.' });
   }
 });
 
-adminRouter.delete('/schedules/:id', async (req, res) => {
-  const admin = getSupabaseAdmin();
-  if (!admin) return;
-  const { error } = await admin.from('schedules').delete().eq('id', req.params.id);
-  if (error) {
+adminRouter.delete('/schedules/:id', (req, res) => {
+  try {
+    const db = getDb();
+    db.prepare('DELETE FROM schedules WHERE id = ?').run(req.params.id);
+    res.json({ ok: true });
+  } catch {
     res.status(500).json({ error: 'Erro ao remover item da grade.' });
-    return;
   }
-  res.json({ ok: true });
 });
 
 // Alerts & Custom Messages
-adminRouter.get('/alerts', async (_req, res) => {
-  const admin = getSupabaseAdmin();
-  if (!admin) return;
-  const { data, error } = await admin.from('alerts').select('*').order('created_at', { ascending: false });
-  if (error) {
+adminRouter.get('/alerts', (_req, res) => {
+  try {
+    const db = getDb();
+    const rows = db.prepare('SELECT * FROM alerts ORDER BY created_at DESC').all();
+    res.json({ alerts: rows.map(serializeAlert) });
+  } catch {
     res.status(500).json({ error: 'Erro ao listar alertas.' });
-    return;
   }
-  res.json({ alerts: data || [] });
 });
 
-adminRouter.post('/alerts', async (req: AuthenticatedRequest, res) => {
-  const admin = getSupabaseAdmin();
-  if (!admin || !req.authUser) return;
+adminRouter.post('/alerts', (req: AuthenticatedRequest, res) => {
+  if (!req.authUser) return;
 
   const title = asNonEmptyString(req.body?.title, 180);
   const message = asNonEmptyString(req.body?.message, 2000);
@@ -280,75 +374,57 @@ adminRouter.post('/alerts', async (req: AuthenticatedRequest, res) => {
   }
 
   try {
-    const { data, error } = await admin
-      .from('alerts')
-      .insert({
-        title,
-        message,
-        severity,
-        alert_type: alertType,
-        target_scope: targetScope,
-        channel_id: asOptionalString(req.body?.channel_id, 64) || null,
-        is_active: req.body?.is_active !== false,
-        expires_at: asOptionalString(req.body?.expires_at, 64) || null,
-        created_by: req.authUser.id,
-      })
-      .select('*')
-      .single();
+    const db = getDb();
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
 
-    if (error) {
-      res.status(500).json({ error: 'Erro ao publicar alerta ou comunicado.' });
-      return;
-    }
-    res.status(201).json({ alert: data });
+    db.prepare(
+      `INSERT INTO alerts (id, title, message, severity, alert_type, target_scope, channel_id, is_active, expires_at, created_by, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      id,
+      title,
+      message,
+      severity,
+      alertType,
+      targetScope,
+      asOptionalString(req.body?.channel_id, 64) || null,
+      req.body?.is_active !== false ? 1 : 0,
+      asOptionalString(req.body?.expires_at, 64) || null,
+      req.authUser.id,
+      now,
+    );
+
+    const inserted = db.prepare('SELECT * FROM alerts WHERE id = ?').get(id);
+    res.status(201).json({ alert: inserted ? serializeAlert(inserted) : null });
   } catch {
     res.status(500).json({ error: 'Falha ao publicar alerta.' });
   }
 });
 
-adminRouter.patch('/alerts/:id', async (req, res) => {
-  const admin = getSupabaseAdmin();
-  if (!admin) return;
-
-  const updates: Record<string, unknown> = {};
-  if (typeof req.body?.is_active === 'boolean') updates.is_active = req.body.is_active;
-  if (typeof req.body?.title === 'string' && req.body.title.trim()) updates.title = req.body.title.trim().slice(0, 180);
-  if (typeof req.body?.message === 'string' && req.body.message.trim()) updates.message = req.body.message.trim().slice(0, 2000);
-
-  const { data, error } = await admin.from('alerts').update(updates).eq('id', req.params.id).select('*').single();
-  if (error) {
-    res.status(500).json({ error: 'Erro ao atualizar alerta.' });
-    return;
-  }
-  res.json({ alert: data });
-});
-
-adminRouter.delete('/alerts/:id', async (req, res) => {
-  const admin = getSupabaseAdmin();
-  if (!admin) return;
-  const { error } = await admin.from('alerts').delete().eq('id', req.params.id);
-  if (error) {
+adminRouter.delete('/alerts/:id', (req, res) => {
+  try {
+    const db = getDb();
+    db.prepare('DELETE FROM alerts WHERE id = ?').run(req.params.id);
+    res.json({ ok: true });
+  } catch {
     res.status(500).json({ error: 'Erro ao remover alerta.' });
-    return;
   }
-  res.json({ ok: true });
 });
 
 // News
-adminRouter.get('/news', async (_req, res) => {
-  const admin = getSupabaseAdmin();
-  if (!admin) return;
-  const { data, error } = await admin.from('news_items').select('*').order('published_at', { ascending: false });
-  if (error) {
+adminRouter.get('/news', (_req, res) => {
+  try {
+    const db = getDb();
+    const rows = db.prepare('SELECT * FROM news_items ORDER BY published_at DESC').all();
+    res.json({ news: rows.map(serializeNews) });
+  } catch {
     res.status(500).json({ error: 'Erro ao listar notícias.' });
-    return;
   }
-  res.json({ news: data || [] });
 });
 
-adminRouter.post('/news', async (req: AuthenticatedRequest, res) => {
-  const admin = getSupabaseAdmin();
-  if (!admin || !req.authUser) return;
+adminRouter.post('/news', (req: AuthenticatedRequest, res) => {
+  if (!req.authUser) return;
 
   const title = asNonEmptyString(req.body?.title, 200);
   const summary = asOptionalString(req.body?.summary, 500);
@@ -367,72 +443,95 @@ adminRouter.post('/news', async (req: AuthenticatedRequest, res) => {
   }
 
   try {
-    const { data, error } = await admin
-      .from('news_items')
-      .insert({
-        title,
-        summary: summary || content.slice(0, 180),
-        content,
-        category,
-        source_provider: asOptionalString(req.body?.source_provider, 60) || 'editorial',
-        external_url: extCheck.value,
-        image_url: imgCheck.value,
-        is_published: req.body?.is_published !== false,
-        author_id: req.authUser.id,
-      })
-      .select('*')
-      .single();
+    const db = getDb();
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
 
-    if (error) {
-      res.status(500).json({ error: 'Erro ao publicar notícia.' });
-      return;
-    }
-    res.status(201).json({ newsItem: data });
+    db.prepare(
+      `INSERT INTO news_items (
+        id, title, summary, content, category, source_provider, external_url, image_url,
+        is_published, published_at, author_id, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      id,
+      title,
+      summary || content.slice(0, 180),
+      content,
+      category,
+      asOptionalString(req.body?.source_provider, 60) || 'editorial',
+      extCheck.value,
+      imgCheck.value,
+      req.body?.is_published !== false ? 1 : 0,
+      now,
+      req.authUser.id,
+      now,
+    );
+
+    const inserted = db.prepare('SELECT * FROM news_items WHERE id = ?').get(id);
+    res.status(201).json({ newsItem: inserted ? serializeNews(inserted) : null });
   } catch {
     res.status(500).json({ error: 'Falha ao salvar notícia.' });
   }
 });
 
-adminRouter.delete('/news/:id', async (req, res) => {
-  const admin = getSupabaseAdmin();
-  if (!admin) return;
-  const { error } = await admin.from('news_items').delete().eq('id', req.params.id);
-  if (error) {
+adminRouter.delete('/news/:id', (req, res) => {
+  try {
+    const db = getDb();
+    db.prepare('DELETE FROM news_items WHERE id = ?').run(req.params.id);
+    res.json({ ok: true });
+  } catch {
     res.status(500).json({ error: 'Erro ao excluir notícia.' });
-    return;
   }
-  res.json({ ok: true });
 });
 
-// RetroMemorial Moderation
-adminRouter.get('/retromemorial/queue', async (_req, res) => {
-  const admin = getSupabaseAdmin();
-  if (!admin) return;
-
+// RetroMemorial Moderation & Reports
+adminRouter.get('/retromemorial/queue', (_req, res) => {
   try {
-    const [itemsRes, contribsRes] = await Promise.all([
-      admin.from('retromemorial_items').select('*, profiles(full_name, email)').order('created_at', { ascending: false }),
-      admin.from('retromemorial_contributions').select('*, profiles:contributor_id(full_name, email), retromemorial_items(title)').order('created_at', { ascending: false }),
-    ]);
+    const db = getDb();
+    const itemRows = db
+      .prepare(
+        `SELECT r.*, u.full_name AS author_full_name, u.email AS author_email, u.login AS author_login
+         FROM retromemorial_items r
+         LEFT JOIN users u ON u.id = r.author_id
+         ORDER BY r.created_at DESC`,
+      )
+      .all();
 
-    if (itemsRes.error || contribsRes.error) {
-      res.status(500).json({ error: 'Erro ao carregar fila de moderação.' });
-      return;
-    }
+    const contribRows = db
+      .prepare(
+        `SELECT c.*,
+                u.full_name AS contributor_full_name, u.email AS contributor_email, u.login AS contributor_login,
+                i.title AS item_title, i.owner_login AS item_owner_login, i.slug AS item_slug
+         FROM retromemorial_contributions c
+         LEFT JOIN users u ON u.id = c.contributor_id
+         LEFT JOIN retromemorial_items i ON i.id = c.item_id
+         ORDER BY c.created_at DESC`,
+      )
+      .all();
+
+    const reportRows = db
+      .prepare(
+        `SELECT rep.*,
+                i.title AS item_title, i.owner_login AS item_owner_login, i.slug AS item_slug,
+                u.full_name AS reporter_full_name, u.email AS reporter_email
+         FROM retromemorial_reports rep
+         LEFT JOIN retromemorial_items i ON i.id = rep.item_id
+         LEFT JOIN users u ON u.id = rep.reporter_id
+         ORDER BY rep.created_at DESC`,
+      )
+      .all();
 
     res.json({
-      items: itemsRes.data || [],
-      contributions: contribsRes.data || [],
+      items: itemRows.map(serializeRetroItem),
+      contributions: contribRows.map(serializeContribution),
+      reports: reportRows.map(serializeReport),
     });
   } catch {
     res.status(500).json({ error: 'Falha ao carregar fila do RetroMemorial.' });
   }
 });
 
-adminRouter.patch('/retromemorial/:id/moderate', async (req, res) => {
-  const admin = getSupabaseAdmin();
-  if (!admin) return;
-
+adminRouter.patch('/retromemorial/:id/moderate', (req, res) => {
   const status = req.body?.status === 'approved' || req.body?.status === 'rejected' ? req.body.status : null;
   if (!status) {
     res.status(400).json({ error: 'Decisão de moderação inválida.' });
@@ -440,41 +539,36 @@ adminRouter.patch('/retromemorial/:id/moderate', async (req, res) => {
   }
 
   try {
-    const { data, error } = await admin
-      .from('retromemorial_items')
-      .update({
-        status,
-        moderation_notes: asOptionalString(req.body?.moderation_notes, 500),
-        updated_at: new Date().toISOString(),
-      })
-      .eq('id', req.params.id)
-      .select('*')
-      .single();
+    const db = getDb();
+    const now = new Date().toISOString();
+    const notes = asOptionalString(req.body?.moderation_notes, 500);
 
-    if (error) {
-      res.status(500).json({ error: 'Erro ao moderar item.' });
+    const result = db
+      .prepare('UPDATE retromemorial_items SET status = ?, moderation_notes = ?, updated_at = ? WHERE id = ?')
+      .run(status, notes, now, req.params.id);
+
+    if (Number(result.changes) === 0) {
+      res.status(404).json({ error: 'Repositório não encontrado.' });
       return;
     }
 
-    // If approved, also mark initial create contribution as merged
     if (status === 'approved') {
-      await admin
-        .from('retromemorial_contributions')
-        .update({ status: 'merged', reviewed_at: new Date().toISOString() })
-        .eq('item_id', req.params.id)
-        .eq('change_type', 'create')
-        .eq('status', 'pending');
+      db.prepare(
+        `UPDATE retromemorial_contributions
+         SET status = 'merged', reviewed_at = ?
+         WHERE item_id = ? AND change_type = 'create' AND status = 'pending'`,
+      ).run(now, req.params.id);
     }
 
-    res.json({ item: data });
+    const updated = db.prepare('SELECT * FROM retromemorial_items WHERE id = ?').get(req.params.id);
+    res.json({ item: updated ? serializeRetroItem(updated) : null });
   } catch {
     res.status(500).json({ error: 'Falha ao aplicar moderação.' });
   }
 });
 
-adminRouter.patch('/retromemorial/contributions/:id/moderate', async (req: AuthenticatedRequest, res) => {
-  const admin = getSupabaseAdmin();
-  if (!admin || !req.authUser) return;
+adminRouter.patch('/retromemorial/contributions/:id/moderate', (req: AuthenticatedRequest, res) => {
+  if (!req.authUser) return;
 
   const status = req.body?.status === 'merged' || req.body?.status === 'rejected' ? req.body.status : null;
   if (!status) {
@@ -483,44 +577,63 @@ adminRouter.patch('/retromemorial/contributions/:id/moderate', async (req: Authe
   }
 
   try {
-    const { data, error } = await admin
-      .from('retromemorial_contributions')
-      .update({
-        status,
-        reviewed_by: req.authUser.id,
-        reviewed_at: new Date().toISOString(),
-      })
-      .eq('id', req.params.id)
-      .select('*')
-      .single();
+    const db = getDb();
+    const now = new Date().toISOString();
+    const result = db
+      .prepare('UPDATE retromemorial_contributions SET status = ?, reviewed_by = ?, reviewed_at = ? WHERE id = ?')
+      .run(status, req.authUser.id, now, req.params.id);
 
-    if (error) {
-      res.status(500).json({ error: 'Erro ao moderar contribuição.' });
+    if (Number(result.changes) === 0) {
+      res.status(404).json({ error: 'Contribuição não encontrada.' });
       return;
     }
 
-    res.json({ contribution: data });
+    const updated = db.prepare('SELECT * FROM retromemorial_contributions WHERE id = ?').get(req.params.id);
+    res.json({ contribution: updated ? serializeContribution(updated) : null });
   } catch {
     res.status(500).json({ error: 'Falha ao atualizar contribuição.' });
   }
 });
 
-// Future API Integrations Registry (News APIs & Notification Webhooks)
-adminRouter.get('/integrations', async (_req, res) => {
-  const admin = getSupabaseAdmin();
-  if (!admin) return;
-  const { data, error } = await admin.from('integration_providers').select('*').order('display_name', { ascending: true });
-  if (error) {
-    res.status(500).json({ error: 'Erro ao carregar provedores de integração.' });
+adminRouter.patch('/retromemorial/reports/:id', (req: AuthenticatedRequest, res) => {
+  if (!req.authUser) return;
+
+  const status = req.body?.status === 'resolved' || req.body?.status === 'dismissed' ? req.body.status : null;
+  if (!status) {
+    res.status(400).json({ error: 'Status de denúncia inválido.' });
     return;
   }
-  res.json({ integrations: data || [] });
+
+  try {
+    const db = getDb();
+    const result = db
+      .prepare('UPDATE retromemorial_reports SET status = ?, reviewed_by = ? WHERE id = ?')
+      .run(status, req.authUser.id, req.params.id);
+
+    if (Number(result.changes) === 0) {
+      res.status(404).json({ error: 'Denúncia não encontrada.' });
+      return;
+    }
+
+    const updated = db.prepare('SELECT * FROM retromemorial_reports WHERE id = ?').get(req.params.id);
+    res.json({ report: updated ? serializeReport(updated) : null });
+  } catch {
+    res.status(500).json({ error: 'Falha ao processar denúncia.' });
+  }
 });
 
-adminRouter.put('/integrations/:key', async (req, res) => {
-  const admin = getSupabaseAdmin();
-  if (!admin) return;
+// Future API Integrations Registry
+adminRouter.get('/integrations', (_req, res) => {
+  try {
+    const db = getDb();
+    const rows = db.prepare('SELECT * FROM integration_providers ORDER BY display_name ASC').all();
+    res.json({ integrations: rows.map(serializeIntegration) });
+  } catch {
+    res.status(500).json({ error: 'Erro ao carregar provedores de integração.' });
+  }
+});
 
+adminRouter.put('/integrations/:key', (req, res) => {
   const providerKey = sanitizeSlug(req.params.key);
   const allowedTypes = ['news_api', 'notifications_webhook', 'push_service'];
   const providerType = allowedTypes.includes(req.body?.provider_type) ? req.body.provider_type : 'news_api';
@@ -537,27 +650,26 @@ adminRouter.put('/integrations/:key', async (req, res) => {
   }
 
   try {
-    const { data, error } = await admin
-      .from('integration_providers')
-      .upsert(
-        {
-          provider_key: providerKey,
-          provider_type: providerType,
-          display_name: displayName,
-          endpoint_url: endpointCheck.value,
-          is_enabled: Boolean(req.body?.is_enabled),
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: 'provider_key' },
-      )
-      .select('*')
-      .single();
+    const db = getDb();
+    const now = new Date().toISOString();
+    const existing = db.prepare('SELECT id FROM integration_providers WHERE provider_key = ?').get(providerKey);
+    const isEnabled = Boolean(req.body?.is_enabled) ? 1 : 0;
 
-    if (error) {
-      res.status(500).json({ error: 'Erro ao salvar configuração de integração.' });
-      return;
+    if (existing) {
+      db.prepare(
+        `UPDATE integration_providers
+         SET provider_type = ?, display_name = ?, endpoint_url = ?, is_enabled = ?, updated_at = ?
+         WHERE provider_key = ?`,
+      ).run(providerType, displayName, endpointCheck.value, isEnabled, now, providerKey);
+    } else {
+      db.prepare(
+        `INSERT INTO integration_providers (id, provider_key, provider_type, display_name, endpoint_url, is_enabled, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      ).run(crypto.randomUUID(), providerKey, providerType, displayName, endpointCheck.value, isEnabled, now);
     }
-    res.json({ integration: data });
+
+    const saved = db.prepare('SELECT * FROM integration_providers WHERE provider_key = ?').get(providerKey);
+    res.json({ integration: saved ? serializeIntegration(saved) : null });
   } catch {
     res.status(500).json({ error: 'Falha ao salvar provedor externo.' });
   }

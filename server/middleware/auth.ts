@@ -1,99 +1,91 @@
 import type { NextFunction, Request, Response } from 'express';
-import { getSupabaseAdmin, isSupabaseServerConfigured } from '../supabaseAdmin.ts';
+import { extractSessionToken, hashToken } from '../auth.ts';
+import { getDb } from '../db.ts';
 
 export type UserRole = 'user' | 'moderator' | 'admin';
 
 export interface AuthenticatedUser {
   id: string;
   email: string;
+  login: string;
   role: UserRole;
   fullName: string;
 }
 
 export interface AuthenticatedRequest extends Request {
   authUser?: AuthenticatedUser;
+  authToken?: string;
 }
 
-function getConfiguredAdminEmails(): string[] {
-  return (process.env.ADMIN_EMAILS || '')
-    .split(',')
-    .map((item) => item.trim().toLowerCase())
-    .filter(Boolean);
-}
-
-export async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
-  if (!isSupabaseServerConfigured()) {
-    res.status(503).json({
-      error: 'Integração com Supabase não configurada no servidor.',
-      code: 'SUPABASE_NOT_CONFIGURED',
-    });
-    return;
+function isSameOriginMutationAllowed(req: Request): boolean {
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
+    return true;
   }
-
-  const authHeader = req.headers.authorization || '';
-  if (!authHeader.startsWith('Bearer ')) {
-    res.status(401).json({ error: 'Token de autenticação ausente.' });
-    return;
+  const origin = req.headers.origin;
+  const host = req.headers.host;
+  if (!origin) {
+    return req.headers['x-requested-with'] === 'NostalTV';
   }
-
-  const token = authHeader.slice(7).trim();
-  if (!token) {
-    res.status(401).json({ error: 'Token de autenticação inválido.' });
-    return;
-  }
-
-  const adminClient = getSupabaseAdmin();
-  if (!adminClient) {
-    res.status(503).json({ error: 'Cliente administrativo Supabase indisponível.' });
-    return;
-  }
-
   try {
-    const { data, error } = await adminClient.auth.getUser(token);
-    if (error || !data.user) {
-      res.status(401).json({ error: 'Sessão expirada ou inválida.' });
-      return;
+    const parsedOrigin = new URL(origin);
+    if (host && parsedOrigin.host === host) {
+      return true;
     }
-
-    const email = (data.user.email || '').toLowerCase();
-    const { data: existingProfile, error: profileError } = await adminClient
-      .from('profiles')
-      .select('id, email, full_name, role')
-      .eq('id', data.user.id)
-      .maybeSingle();
-
-    if (profileError) {
-      res.status(500).json({ error: 'Erro ao verificar permissões do usuário.' });
-      return;
-    }
-
-    let role: UserRole = 'user';
-    let fullName = typeof data.user.user_metadata?.full_name === 'string' ? data.user.user_metadata.full_name : '';
-
-    if (existingProfile) {
-      role = (existingProfile.role as UserRole) || 'user';
-      fullName = existingProfile.full_name || fullName;
-    } else {
-      const adminEmails = getConfiguredAdminEmails();
-      const initialRole: UserRole = adminEmails.includes(email) ? 'admin' : 'user';
-      const { error: insertError } = await adminClient.from('profiles').insert({
-        id: data.user.id,
-        email: data.user.email || '',
-        full_name: fullName,
-        role: initialRole,
-      });
-      if (!insertError) {
-        role = initialRole;
+    const appUrl = (process.env.APP_URL || '').trim();
+    if (appUrl && !appUrl.includes('MY_APP_URL')) {
+      const parsedApp = new URL(appUrl);
+      if (parsedOrigin.host === parsedApp.host) {
+        return true;
       }
     }
+  } catch {
+    return false;
+  }
+  return false;
+}
 
-    req.authUser = {
-      id: data.user.id,
-      email: data.user.email || '',
-      role,
-      fullName,
-    };
+export function resolveAuthenticatedUser(req: Request): { user: AuthenticatedUser; token: string } | null {
+  const { token, source } = extractSessionToken(req);
+  if (!token) return null;
 
+  if (source === 'cookie' && !isSameOriginMutationAllowed(req)) {
+    return null;
+  }
+
+  const db = getDb();
+  const nowIso = new Date().toISOString();
+  const row = db
+    .prepare(
+      `SELECT u.id, u.email, u.login, u.role, u.full_name
+       FROM sessions s
+       JOIN users u ON u.id = s.user_id
+       WHERE s.token_hash = ? AND s.expires_at > ?`,
+    )
+    .get(hashToken(token), nowIso);
+
+  if (!row) return null;
+
+  return {
+    token,
+    user: {
+      id: String(row.id),
+      email: String(row.email),
+      login: String(row.login),
+      role: (String(row.role) as UserRole) || 'user',
+      fullName: String(row.full_name || ''),
+    },
+  };
+}
+
+export function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+  try {
+    const resolved = resolveAuthenticatedUser(req);
+    if (!resolved) {
+      res.status(401).json({ error: 'Sessão expirada ou não autenticada. Faça login para continuar.' });
+      return;
+    }
+    req.authUser = resolved.user;
+    req.authToken = resolved.token;
     next();
   } catch {
     res.status(500).json({ error: 'Falha interna ao validar autenticação.' });

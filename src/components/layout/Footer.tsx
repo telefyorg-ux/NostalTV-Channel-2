@@ -1,39 +1,83 @@
 import { Link } from 'react-router-dom';
+import { BrandLogo } from './Navbar';
+
+const platformLinks = [
+  { label: 'Conteúdo', to: '/conteudo' },
+  { label: 'Programação', to: '/programacao' },
+  { label: 'Alertas', to: '/alertas' },
+  { label: 'Retromemorial', to: '/retromemorial' },
+  { label: 'Entrar', to: '/login' },
+  { label: 'Criar conta', to: '/register' },
+];
+
+const supportLinks = [
+  { label: 'Minha conta', to: '/conta' },
+  { label: 'Central de ajuda', to: '/ajuda' },
+  { label: 'Termos de uso', to: '/termos' },
+  { label: 'Privacidade', to: '/privacidade' },
+];
 
 export function Footer() {
   return (
-    <footer className="border-t border-slate-800/80 bg-[#070A0F] mt-20">
-      <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 py-12">
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-8">
-          <div>
-            <Link to="/" className="font-display text-lg font-bold tracking-tight text-slate-100">
-              NostalTV
-            </Link>
-            <p className="mt-2 max-w-md text-sm text-slate-400">
-              Transmissão digital em HLS, central pública de alertas e preservação colaborativa de acervos culturais.
-            </p>
+    <footer className="border-t border-zinc-800/70 bg-[#09090b]/70 mt-16">
+      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-12 grid gap-8 md:grid-cols-4">
+        <div className="md:col-span-2">
+          <div className="mb-3">
+            <BrandLogo subtitle="Brasil · Channel Site" size="lg" />
           </div>
-
-          <nav className="flex flex-wrap items-center gap-6 text-sm text-slate-400" aria-label="Links do rodapé">
-            <Link to="/streaming" className="hover:text-slate-100 transition-colors whitespace-nowrap">
-              Streaming
+          <p className="text-sm text-zinc-400 max-w-sm leading-relaxed">
+            Canais de TV online e filmes em um só lugar. Todo o catálogo aberto para você assistir quando quiser.
+          </p>
+          <p className="text-sm text-zinc-400 max-w-sm mt-3">
+            Precisa de ajuda? Consulte a{' '}
+            <Link to="/ajuda" className="text-emerald-400 hover:underline">
+              Central de ajuda
+            </Link>{' '}
+            ou fale com o{' '}
+            <Link to="/suporte" className="text-emerald-400 hover:underline">
+              Suporte
             </Link>
-            <Link to="/alertas" className="hover:text-slate-100 transition-colors whitespace-nowrap">
-              Alertas e Notícias
-            </Link>
-            <Link to="/retromemorial" className="hover:text-slate-100 transition-colors whitespace-nowrap">
-              RetroMemorial
-            </Link>
-            <Link to="/auth" className="hover:text-slate-100 transition-colors whitespace-nowrap">
-              Conta
-            </Link>
-          </nav>
+            .
+          </p>
         </div>
 
-        <div className="mt-8 border-t border-slate-800/60 pt-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4 text-xs text-slate-500">
-          <span>NostalTV · Plataforma de Mídia e Memória Digital</span>
-          <span>Arquitetura aberta para preservação cultural</span>
+        <div>
+          <h4 className="font-semibold text-sm text-zinc-100 mb-3">
+            <Link to="/" className="hover:text-emerald-400 transition-colors">
+              Plataforma
+            </Link>
+          </h4>
+          <ul className="space-y-2 text-sm text-zinc-400">
+            {platformLinks.map((item) => (
+              <li key={item.to}>
+                <Link to={item.to} className="hover:text-zinc-100 transition-colors">
+                  {item.label}
+                </Link>
+              </li>
+            ))}
+          </ul>
         </div>
+
+        <div>
+          <h4 className="font-semibold text-sm text-zinc-100 mb-3">
+            <Link to="/suporte" className="hover:text-emerald-400 transition-colors">
+              Suporte
+            </Link>
+          </h4>
+          <ul className="space-y-2 text-sm text-zinc-400">
+            {supportLinks.map((item) => (
+              <li key={item.to}>
+                <Link to={item.to} className="hover:text-zinc-100 transition-colors">
+                  {item.label}
+                </Link>
+              </li>
+            ))}
+          </ul>
+        </div>
+      </div>
+
+      <div className="border-t border-zinc-800/70 py-6 px-4 text-center text-xs text-zinc-500">
+        © {new Date().getFullYear()} NostalTV. Todos os direitos reservados.
       </div>
     </footer>
   );

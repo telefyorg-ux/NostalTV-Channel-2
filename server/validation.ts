@@ -18,6 +18,9 @@ export function validateSafeMediaOrLinkUrl(raw: string | null | undefined): { va
   if (!trimmed) {
     return { valid: true, value: null };
   }
+  if (/^\/uploads\/retromemorial\/[a-zA-Z0-9._-]+$/.test(trimmed)) {
+    return { valid: true, value: trimmed };
+  }
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
